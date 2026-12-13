@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import urllib.request
 import numpy as np
 import pandas as pd
 import tensorflow as tf
@@ -27,9 +28,10 @@ CLASS_DESCRIPTIONS = {
 }
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "models", "dual_head_resnet50.keras")
-DL_RESULTS_PATH = os.path.join(BASE_DIR, "results", "pretrained_dual_head_results.json")
-BASELINE_CSV_PATH = os.path.join(BASE_DIR, "results", "baseline_summary.csv")
+MODEL_PATH = os.path.join(BASE_DIR, "results", "dual_head_resnet50.keras")
+SUMMARY_PATH = os.path.join(BASE_DIR, "results", "summary.csv")
+DL_RESULTS_PATH = os.path.join(BASE_DIR, "results_old", "pretrained_dual_head_results.json")
+BASELINE_CSV_PATH = os.path.join(BASE_DIR, "results_old", "baseline_summary.csv")
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 MODEL_URL = "https://huggingface.co/aiimii7744/neu-surface-defect-resnet50/resolve/main/dual_head_resnet50.keras"
 
@@ -324,6 +326,13 @@ def apply_styles():
 @st.cache_resource(show_spinner="Loading ResNet50 Dual-Head model...")
 def load_dual_head_model(model_path: str):
     if not os.path.exists(model_path):
+        try:
+            os.makedirs(os.path.dirname(model_path), exist_ok=True)
+            urllib.request.urlretrieve(MODEL_URL, model_path + ".part")
+            os.replace(model_path + ".part", model_path)
+        except Exception:
+            pass
+    if not os.path.exists(model_path):
         return None, f"Model file not found at: {model_path}"
     try:
         m = tf.keras.models.load_model(model_path, compile=False)
@@ -336,6 +345,17 @@ def load_dual_head_model(model_path: str):
 def load_benchmark_data():
     dl_data = None
     baseline_df = None
+
+    # Results written by NEU_DET_Pipeline.ipynb; results_old/ is used only until it has run.
+    if os.path.exists(SUMMARY_PATH):
+        df = pd.read_csv(SUMMARY_PATH)
+        is_cnn = df["model"].str.startswith("ResNet50")
+        dl_data = {"model": "ResNet50_DualHead"}
+        for _, r in df[is_cnn].iterrows():
+            dl_data[r["split"]] = r.to_dict()
+        baseline_df = df[~is_cnn].copy()
+        baseline_df["features"] = baseline_df["model"].str.replace("Classical ", "").str.lower()
+        return dl_data, baseline_df
 
     if os.path.exists(DL_RESULTS_PATH):
         try:
@@ -464,7 +484,7 @@ def render_inspector(model, model_err: str | None, warn_thresh: float, crit_thre
                 disp_img, batch = preprocess_uploaded_image(pil_img, target_size=(224, 224))
                 img_info = f"File: {uploaded.name} | Resized Preview (224×224) | Original: {pil_img.size[0]}×{pil_img.size[1]}"
                 st.success(f"Image loaded: {uploaded.name}")
-                st.image(disp_img, caption=img_info, use_container_width=True)
+                st.image(disp_img, caption=img_info, width="stretch")
             except Exception as e:
                 upload_err = str(e)
                 st.error(f"Could not process image: {upload_err}")
@@ -596,7 +616,7 @@ def render_benchmarks(dl_data: dict | None, baseline_df: pd.DataFrame | None):
         df = pd.DataFrame(rows)
         selected_split = st.selectbox("Filter Split", ["All", "test", "val", "cv_mean"], index=0)
         view_df = df if selected_split == "All" else df[df["Split"] == selected_split]
-        st.dataframe(view_df, use_container_width=True, hide_index=True)
+        st.dataframe(view_df, width="stretch", hide_index=True)
     else:
         st.info("Benchmark summary files not found in `results/`.")
 
