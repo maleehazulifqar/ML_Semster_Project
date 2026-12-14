@@ -2,12 +2,14 @@ import base64
 import json
 import os
 import urllib.request
+
 import numpy as np
 import pandas as pd
-import tensorflow as tf
-from PIL import Image
 import streamlit as st
-from tensorflow.keras.applications.resnet50 import preprocess_input as resnet_preprocess
+from PIL import Image
+
+# TensorFlow is imported lazily (only when the model is loaded), so the dashboard
+# still runs on deployments where TensorFlow is not installed.
 
 CLASS_NAMES = [
     "Crazing",
@@ -27,6 +29,10 @@ CLASS_DESCRIPTIONS = {
     "scratches": "Linear mechanical abrasion marks along or across the strip.",
 }
 
+# ResNet50 (Keras) preprocessing: RGB -> BGR, then subtract ImageNet mean.
+# Done with numpy so TensorFlow is not needed for preprocessing.
+RESNET_MEAN_BGR = np.array([103.939, 116.779, 123.68], dtype=np.float32)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "results", "dual_head_resnet50.keras")
 SUMMARY_PATH = os.path.join(BASE_DIR, "results", "summary.csv")
@@ -34,6 +40,7 @@ DL_RESULTS_PATH = os.path.join(BASE_DIR, "results_old", "pretrained_dual_head_re
 BASELINE_CSV_PATH = os.path.join(BASE_DIR, "results_old", "baseline_summary.csv")
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 MODEL_URL = "https://huggingface.co/aiimii7744/neu-surface-defect-resnet50/resolve/main/dual_head_resnet50.keras"
+
 
 def find_asset_file(base_name: str) -> str | None:
     for ext in [".jpg", ".jpeg", ".png", ".webp", ".jpg.jpg", ".png.png"]:
@@ -325,6 +332,11 @@ def apply_styles():
 
 @st.cache_resource(show_spinner="Loading ResNet50 Dual-Head model...")
 def load_dual_head_model(model_path: str):
+    try:
+        import tensorflow as tf
+    except ImportError:
+        return None, "TensorFlow is deployment par install nahi hai. requirements.txt mein tensorflow-cpu add karein."
+
     if not os.path.exists(model_path):
         try:
             os.makedirs(os.path.dirname(model_path), exist_ok=True)
@@ -373,11 +385,17 @@ def load_benchmark_data():
     return dl_data, baseline_df
 
 
+def resnet_preprocess_np(batch: np.ndarray) -> np.ndarray:
+    """Same as keras resnet50.preprocess_input (caffe mode), without TensorFlow."""
+    x = batch[..., ::-1].astype(np.float32)  # RGB -> BGR
+    return x - RESNET_MEAN_BGR
+
+
 def preprocess_uploaded_image(pil_img: Image.Image, target_size=(224, 224)) -> tuple[np.ndarray, np.ndarray]:
     rgb_img = pil_img.convert("RGB").resize(target_size, Image.Resampling.BILINEAR)
     arr = np.asarray(rgb_img, dtype=np.float32)
     batch = np.expand_dims(arr.copy(), axis=0)
-    batch = resnet_preprocess(batch)
+    batch = resnet_preprocess_np(batch)
     return np.asarray(rgb_img), batch
 
 
@@ -427,15 +445,15 @@ def render_kpis(dl_data: dict | None, baseline_df: pd.DataFrame | None):
     dl_f1 = "—"
     dl_r2 = "—"
     if dl_data and "test" in dl_data:
-        dl_acc = f"{dl_data['test'].get('accuracy', 0.0) * 100:.2f}%"
-        dl_f1 = f"{dl_data['test'].get('f1', 0.0):.4f}"
-        dl_r2 = f"{dl_data['test'].get('r2', 0.0):.4f}"
+        dl_acc = f"{float(dl_data['test'].get('accuracy', 0.0)) * 100:.2f}%"
+        dl_f1 = f"{float(dl_data['test'].get('f1', 0.0)):.4f}"
+        dl_r2 = f"{float(dl_data['test'].get('r2', 0.0)):.4f}"
 
     best_base = "—"
     if baseline_df is not None and not baseline_df.empty:
         test_rows = baseline_df[baseline_df["split"] == "test"]
         if not test_rows.empty:
-            best_base = f"{test_rows['accuracy'].max() * 100:.2f}%"
+            best_base = f"{float(test_rows['accuracy'].max()) * 100:.2f}%"
 
     cards = [
         (c1, "DL Test Accuracy", dl_acc, "ResNet50 Dual-Head (270 test samples)"),
@@ -465,6 +483,7 @@ def render_inspector(model, model_err: str | None, warn_thresh: float, crit_thre
     batch = None
     img_info = ""
     upload_err = None
+    uploaded = None
 
     with col_left:
         st.subheader("Sample Image Input")
@@ -482,7 +501,10 @@ def render_inspector(model, model_err: str | None, warn_thresh: float, crit_thre
             try:
                 pil_img = Image.open(uploaded)
                 disp_img, batch = preprocess_uploaded_image(pil_img, target_size=(224, 224))
-                img_info = f"File: {uploaded.name} | Resized Preview (224×224) | Original: {pil_img.size[0]}×{pil_img.size[1]}"
+                img_info = (
+                    f"File: {uploaded.name} | Resized Preview (224×224) | "
+                    f"Original: {pil_img.size[0]}×{pil_img.size[1]}"
+                )
                 st.success(f"Image loaded: {uploaded.name}")
                 st.image(disp_img, caption=img_info, width="stretch")
             except Exception as e:
@@ -518,7 +540,8 @@ def render_inspector(model, model_err: str | None, warn_thresh: float, crit_thre
 
             probs = np.atleast_1d(np.asarray(probs, dtype=np.float32))
             if probs.min() < 0.0 or not np.isclose(probs.sum(), 1.0, atol=1e-2):
-                probs = tf.nn.softmax(probs).numpy()
+                e = np.exp(probs - probs.max())
+                probs = e / e.sum()
 
             top_idx = int(np.argmax(probs))
             top_class = CLASS_NAMES[top_idx] if top_idx < len(CLASS_NAMES) else f"Class_{top_idx}"
@@ -638,8 +661,8 @@ def main():
         st.markdown("---")
         st.markdown("### System Status")
         st.markdown(f"- **ResNet50 Model:** {'Loaded' if model is not None else 'Missing'}")
-        st.markdown(f"- **DL Metrics JSON:** {'Available' if dl_data is not None else 'Missing'}")
-        st.markdown(f"- **Baseline CSV:** {'Available' if baseline_df is not None else 'Missing'}")
+        st.markdown(f"- **DL Metrics:** {'Available' if dl_data is not None else 'Missing'}")
+        st.markdown(f"- **Baseline Table:** {'Available' if baseline_df is not None else 'Missing'}")
         st.markdown(f"- **Banner Image:** {'Found' if banner_found else 'Not Found in assets/'}")
 
     render_banner()
